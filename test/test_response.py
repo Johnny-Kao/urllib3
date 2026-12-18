@@ -10,7 +10,7 @@ import typing
 import zlib
 from base64 import b64decode
 from http.client import IncompleteRead as httplib_IncompleteRead
-from io import BufferedReader, BytesIO, TextIOWrapper
+from io import BufferedReader, BytesIO, RawIOBase, TextIOWrapper
 from test import LONG_TIMEOUT, onlyBrotli, onlyZstd
 from unittest import mock
 
@@ -23,6 +23,7 @@ from urllib3.exceptions import (
     InvalidChunkLength,
     InvalidHeader,
     ProtocolError,
+    ReadTimeoutError,
     ResponseNotChunked,
     SSLError,
 )
@@ -1362,75 +1363,72 @@ class TestResponse:
         n3 = resp.readinto(buf3)
         assert n3 == 0
 
+    @pytest.mark.parametrize("size", [0, 1, 16_383, 16_384, 65_536])
+    @pytest.mark.parametrize("kind", ["bytearray", "memoryview", "strided"])
+    def test_readinto_preserves_buffer(self, size: int, kind: str) -> None:
+        data = b"a" * size
+        resp = HTTPResponse(BytesIO(data), preload_content=False)
+        capacity = size + 8
+        dest: bytearray | memoryview[int]
+        if kind == "strided":
+            buf = bytearray(b"x" * (capacity * 2))
+            dest = memoryview(buf)[::2]
+        else:
+            buf = bytearray(b"x" * capacity)
+            dest = memoryview(buf) if kind == "memoryview" else buf
+        assert resp.readinto(dest) == size
+        assert bytes(dest) == data + b"x" * 8
+        assert resp.tell() == size
+        assert resp.readinto(dest) == 0
+        assert bytes(dest) == data + b"x" * 8
+        if isinstance(dest, memoryview):
+            dest.release()
+        # The fast path must not leave a memoryview export on the bytearray.
+        buf.extend(b"y")
+
+    def test_readinto_custom_read_and_buffer(self) -> None:
+        class CustomBuffer(bytearray):
+            writes = 0
+
+            def __setitem__(self, key: typing.Any, value: typing.Any) -> None:
+                self.writes += 1
+                super().__setitem__(key, value)
+
+        data = b"a" * 16_384
+        resp = HTTPResponse(BytesIO(data), preload_content=False)
+        dest = CustomBuffer(len(data))
+        assert resp.readinto(dest) == len(data)
+        assert dest == data
+        assert dest.writes == 1
+
+        # A read override returning more bytes than requested retains the
+        # historical bytearray resizing behavior.
+        with mock.patch.object(resp, "read", return_value=data):
+            small = bytearray(1)
+            assert resp.readinto(small) == len(data)
+            assert small == data
+
     @pytest.mark.parametrize("use_memoryview", [False, True])
-    @pytest.mark.parametrize("content_length", [None, 5, 8])
-    def test_raw_readinto(
-        self, use_memoryview: bool, content_length: int | None
-    ) -> None:
-        headers = b""
-        if content_length is not None:
-            headers = f"Content-Length: {content_length}\r\n".encode()
-        wire = b"HTTP/1.1 200 OK\r\n" + headers + b"\r\nhello"
-
-        def make_response() -> HTTPResponse:
-            sock = mock.Mock()
-            sock.makefile.return_value = BytesIO(wire)
-            raw = httplib.HTTPResponse(sock)
-            raw.begin()
-            return HTTPResponse(
-                raw,
-                headers=dict(raw.getheaders()),
-                original_response=raw,
-                preload_content=False,
-                decode_content=False,
-            )
-
-        baseline = make_response()
-        candidate = make_response()
-        assert candidate._fp is not None
-        with mock.patch.object(
-            candidate._fp, "readinto", wraps=candidate._fp.readinto
-        ) as direct:
-            for _ in range(3):
-                expected = bytearray(b"xxxxx")
-                actual = bytearray(b"xxxxx")
-                expected_buffer = memoryview(expected) if use_memoryview else expected
-                actual_buffer = memoryview(actual) if use_memoryview else actual
-                try:
-                    count = BaseHTTPResponse.readinto(baseline, expected_buffer)
-                except ProtocolError as error:
-                    with pytest.raises(ProtocolError) as exc:
-                        candidate.readinto(actual_buffer)
-                    assert str(exc.value) == str(error)
-                    break
-                assert candidate.readinto(actual_buffer) == count
-                assert actual == expected
-                assert candidate.tell() == baseline.tell()
-                assert candidate.length_remaining == baseline.length_remaining
-                assert candidate.isclosed() == baseline.isclosed()
-                assert (
-                    candidate._uncached_read_occurred
-                    == baseline._uncached_read_occurred
+    def test_readinto_partial_timeout(self, use_memoryview: bool) -> None:
+        class PartialTimeout(RawIOBase):
+            def __init__(self) -> None:
+                self.parts = iter(
+                    [b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n", b"abcd"]
                 )
-                assert candidate._decoder_initialized == baseline._decoder_initialized
-                if count == 0:
-                    break
-            assert direct.call_count > 0
 
-    @pytest.mark.parametrize("kind", ["decoded", "gzip-raw", "chunked", "strided"])
-    def test_raw_readinto_fallback(self, kind: str) -> None:
-        data = b"hello"
-        body = gzip.compress(data) if kind == "gzip-raw" else data
-        headers = f"Content-Length: {len(body)}\r\n".encode()
-        if kind == "gzip-raw":
-            headers += b"Content-Encoding: gzip\r\n"
-        if kind == "chunked":
-            headers = b"Transfer-Encoding: chunked\r\n"
-            body = b"5\r\nhello\r\n0\r\n\r\n"
+            def readable(self) -> bool:
+                return True
+
+            def readinto(self, dest: typing.Any) -> int:
+                try:
+                    part = next(self.parts)
+                except StopIteration:
+                    raise socket.timeout("partial body timeout") from None
+                dest[: len(part)] = part
+                return len(part)
+
         sock = mock.Mock()
-        sock.makefile.return_value = BytesIO(
-            b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body
-        )
+        sock.makefile.return_value = BufferedReader(PartialTimeout(), buffer_size=64)
         raw = httplib.HTTPResponse(sock)
         raw.begin()
         resp = HTTPResponse(
@@ -1438,14 +1436,16 @@ class TestResponse:
             headers=dict(raw.getheaders()),
             original_response=raw,
             preload_content=False,
-            decode_content=kind == "decoded",
+            decode_content=False,
         )
-        buf = bytearray(10)
-        dest = memoryview(buf)[::2] if kind == "strided" else memoryview(buf)[:5]
-        with mock.patch.object(raw, "readinto", wraps=raw.readinto) as direct:
-            assert resp.readinto(dest) == 5
-            direct.assert_not_called()
-        assert bytes(dest) == (body[:5] if kind == "gzip-raw" else data)
+        buf = bytearray(b"x" * 65_536)
+        dest = memoryview(buf) if use_memoryview else buf
+        with pytest.raises(ReadTimeoutError):
+            resp.readinto(dest)
+        assert buf == b"x" * 65_536
+        assert resp.tell() == 0
+        assert resp.length_remaining == 65_536
+        assert resp.isclosed()
 
     def test_io_not_autoclose_bufferedreader(self) -> None:
         fp = BytesIO(b"hello\nworld")

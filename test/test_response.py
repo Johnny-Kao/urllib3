@@ -1383,8 +1383,9 @@ class TestResponse:
         assert bytes(dest) == data + b"x" * 8
         if isinstance(dest, memoryview):
             dest.release()
-        # The fast path must not leave a memoryview export on the bytearray.
-        buf.extend(b"y")
+        else:
+            # The fast path must not leave a memoryview export on the bytearray.
+            buf.extend(b"y")
 
     def test_readinto_custom_read_and_buffer(self) -> None:
         class CustomBuffer(bytearray):

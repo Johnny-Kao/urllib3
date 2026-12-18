@@ -707,12 +707,15 @@ class BaseHTTPResponse(io.IOBase):
         if len(temp) == 0:
             return 0
         # Keep read() separate from the write so a failed read leaves b unchanged.
-        # Large bytes-to-bytearray slice assignments can create a temporary
-        # bytearray. A memoryview avoids this extra copy without resizing b.
+        # CPython creates a temporary bytearray for bytes-to-bytearray slice
+        # assignment. Avoid that allocation for large reads, where the gain
+        # outweighs memoryview overhead. Keep the other paths unchanged.
         if (
-            16_384 <= len(temp) <= len(b)
+            type(temp) is bytes
+            and 1_048_576 <= len(temp)
             and type(b) is bytearray
-            and type(temp) is bytes
+            and len(temp) <= len(b)
+            and sys.implementation.name == "cpython"
         ):
             with memoryview(b) as view:
                 view[: len(temp)] = temp

@@ -1363,7 +1363,7 @@ class TestResponse:
         n3 = resp.readinto(buf3)
         assert n3 == 0
 
-    @pytest.mark.parametrize("size", [0, 1, 16_383, 16_384, 65_536])
+    @pytest.mark.parametrize("size", [0, 1, 65_536, 1_048_575, 1_048_576])
     @pytest.mark.parametrize("kind", ["bytearray", "memoryview", "strided"])
     def test_readinto_preserves_buffer(self, size: int, kind: str) -> None:
         data = b"a" * size
@@ -1395,7 +1395,7 @@ class TestResponse:
                 self.writes += 1
                 super().__setitem__(key, value)
 
-        data = b"a" * 16_384
+        data = b"a" * 1_048_576
         resp = HTTPResponse(BytesIO(data), preload_content=False)
         dest = CustomBuffer(len(data))
         assert resp.readinto(dest) == len(data)
@@ -1414,7 +1414,7 @@ class TestResponse:
         class PartialTimeout(RawIOBase):
             def __init__(self) -> None:
                 self.parts = iter(
-                    [b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n", b"abcd"]
+                    [b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n", b"abcd"]
                 )
 
             def readable(self) -> bool:
@@ -1439,13 +1439,13 @@ class TestResponse:
             preload_content=False,
             decode_content=False,
         )
-        buf = bytearray(b"x" * 65_536)
+        buf = bytearray(b"x" * 1_048_576)
         dest = memoryview(buf) if use_memoryview else buf
         with pytest.raises(ReadTimeoutError):
             resp.readinto(dest)
-        assert buf == b"x" * 65_536
+        assert buf == b"x" * 1_048_576
         assert resp.tell() == 0
-        assert resp.length_remaining == 65_536
+        assert resp.length_remaining == 1_048_576
         assert resp.isclosed()
 
     def test_io_not_autoclose_bufferedreader(self) -> None:

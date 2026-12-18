@@ -1423,7 +1423,7 @@ class TestResponse:
                 try:
                     part = next(self.parts)
                 except StopIteration:
-                    raise socket.timeout("partial body timeout") from None
+                    raise TimeoutError("partial body timeout") from None
                 dest[: len(part)] = part
                 return len(part)
 

@@ -1364,7 +1364,9 @@ class TestResponse:
 
     @pytest.mark.parametrize("use_memoryview", [False, True])
     @pytest.mark.parametrize("content_length", [None, 5, 8])
-    def test_raw_readinto(self, use_memoryview: bool, content_length: int | None) -> None:
+    def test_raw_readinto(
+        self, use_memoryview: bool, content_length: int | None
+    ) -> None:
         headers = b""
         if content_length is not None:
             headers = f"Content-Length: {content_length}\r\n".encode()

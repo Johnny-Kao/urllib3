@@ -1409,7 +1409,8 @@ class TestResponse:
                 assert candidate.length_remaining == baseline.length_remaining
                 assert candidate.isclosed() == baseline.isclosed()
                 assert (
-                    candidate._uncached_read_occurred == baseline._uncached_read_occurred
+                    candidate._uncached_read_occurred
+                    == baseline._uncached_read_occurred
                 )
                 assert candidate._decoder_initialized == baseline._decoder_initialized
                 if count == 0:

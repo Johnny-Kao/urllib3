@@ -1100,6 +1100,55 @@ class HTTPResponse(BaseHTTPResponse):
                 self.length_remaining -= len(data)
         return data
 
+    def readinto(self, b: bytearray | memoryview[int]) -> int:
+        fp = self._fp
+        # Preserve read() overrides, custom file objects, decoded responses,
+        # and chunked error handling. Only use the stdlib raw body fast path
+        # with a buffer whose byte length and element count agree.
+        if (
+            type(self) is not HTTPResponse
+            or type(fp) is not _HttplibHTTPResponse
+            or self.decode_content
+            or self._has_decoded_content
+            or self.chunked
+            or fp.chunked
+            or not b
+            or (
+                type(b) is not bytearray
+                and not (
+                    isinstance(b, memoryview)
+                    and b.ndim == 1
+                    and b.format == "B"
+                    and b.c_contiguous
+                    and not b.readonly
+                )
+            )
+            or (len(b) > 2**31 - 1 and util.IS_PYOPENSSL)
+        ):
+            return super().readinto(b)
+
+        self._init_decoder()
+        if self._decoder is not None or len(self._decoded_buffer):
+            return super().readinto(b)
+
+        with self._error_catcher():
+            n = fp.readinto(b) if not fp.closed else 0
+            if n == 0:
+                fp.close()
+                if (
+                    self.enforce_content_length
+                    and self.length_remaining is not None
+                    and self.length_remaining != 0
+                ):
+                    raise IncompleteRead(self._fp_bytes_read, self.length_remaining)
+
+        self._uncached_read_occurred = True
+        if n:
+            self._fp_bytes_read += n
+            if self.length_remaining is not None:
+                self.length_remaining -= n
+        return n
+
     def read(
         self,
         amt: int | None = None,
